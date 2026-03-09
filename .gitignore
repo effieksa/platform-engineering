@@ -1,0 +1,11 @@
+.terraform/
+*.tfstate
+*.tfstate.backup
+*.tfvars
+.terraform.lock.hcl
+node_modules/
+dist/
+.DS_Store
+.idea/
+.vscode/
+*.env

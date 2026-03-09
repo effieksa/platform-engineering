@@ -1,0 +1,199 @@
+# =============================================================================
+# Backstage — Internal Developer Portal Configuration
+# =============================================================================
+# Backstage is the single pane of glass for the engineering organization:
+#   - Service Catalog: every microservice, library, API, and infrastructure
+#     component is registered here with ownership, docs, and health status
+#   - Software Templates (Scaffolder): golden path templates so developers
+#     can spin up a new production-ready service in < 5 minutes
+#   - TechDocs: auto-generated documentation from markdown in each repo
+#   - Plugins: ArgoCD, GitHub Actions, Kubernetes, PagerDuty, Cost Insights
+#
+# Why Backstage:
+#   Without an IDP, platform capabilities are scattered across wikis, runbooks,
+#   Slack messages, and tribal knowledge. Backstage centralizes them and makes
+#   the golden path the path of least resistance.
+# =============================================================================
+app:
+  title: "Platform Engineering Portal"
+  baseUrl: https://backstage.internal.company.com
+
+organization:
+  name: "Engineering Platform"
+
+backend:
+  baseUrl: https://backstage.internal.company.com
+  listen:
+    port: 7007
+  csp:
+    connect-src: ["'self'", 'http:', 'https:']
+  cors:
+    origin: https://backstage.internal.company.com
+    methods: [GET, HEAD, PATCH, POST, PUT, DELETE]
+    credentials: true
+  database:
+    client: pg
+    connection:
+      host: ${POSTGRES_HOST}
+      port: ${POSTGRES_PORT}
+      user: ${POSTGRES_USER}
+      password: ${POSTGRES_PASSWORD}
+      database: backstage
+      ssl:
+        require: true
+        rejectUnauthorized: true
+  cache:
+    store: redis
+    connection: redis://:${REDIS_PASSWORD}@redis:6379
+
+# =============================================================================
+# Integrations — connects Backstage to source control and cloud
+# =============================================================================
+integrations:
+  github:
+    - host: github.com
+      token: ${GITHUB_TOKEN}
+  aws:
+    - accountId: ${AWS_ACCOUNT_ID}
+      accessKeyId: ${AWS_ACCESS_KEY_ID}
+      secretAccessKey: ${AWS_SECRET_ACCESS_KEY}
+      region: ${AWS_REGION}
+
+# =============================================================================
+# Authentication — SSO via GitHub OAuth (swap for Okta/Azure AD in enterprise)
+# =============================================================================
+auth:
+  environment: production
+  session:
+    secret: ${AUTH_SESSION_SECRET}
+  providers:
+    github:
+      production:
+        clientId: ${GITHUB_CLIENT_ID}
+        clientSecret: ${GITHUB_CLIENT_SECRET}
+        signIn:
+          resolvers:
+            - resolver: usernameMatchingUserEntityName
+    guest: null  # Disabled in production
+
+# =============================================================================
+# Catalog — where all software components live
+# =============================================================================
+catalog:
+  import:
+    entityFilename: catalog-info.yaml
+    pullRequestBranchName: backstage-integration
+  rules:
+    - allow:
+        - Component
+        - API
+        - Resource
+        - Location
+        - Group
+        - User
+        - System
+        - Domain
+
+  # Locations tell Backstage where to find catalog entries
+  locations:
+    # Platform team's own catalog (this repo)
+    - type: url
+      target: https://github.com/company/platform-engineering/blob/main/backstage/catalog/all-components.yaml
+      rules:
+        - allow: [Component, API, Resource, Location, System, Domain]
+
+    # Auto-discover catalog-info.yaml from all GitHub repos
+    - type: github-discovery
+      target: https://github.com/company
+      rules:
+        - allow: [Component, API]
+
+    # Infrastructure resources (Crossplane-managed)
+    - type: url
+      target: https://github.com/company/platform-engineering/blob/main/backstage/catalog/infrastructure.yaml
+      rules:
+        - allow: [Resource]
+
+    # Org structure (teams and members)
+    - type: url
+      target: https://github.com/company/platform-engineering/blob/main/backstage/catalog/org.yaml
+      rules:
+        - allow: [Group, User]
+
+# =============================================================================
+# Scaffolder — software templates (golden paths)
+# =============================================================================
+scaffolder:
+  defaultAuthor:
+    name: "Platform Bot"
+    email: platform-bot@company.com
+  defaultCommitMessage: "feat: scaffold new service via Backstage"
+
+# =============================================================================
+# TechDocs — auto-generate docs from markdown in each repo
+# =============================================================================
+techdocs:
+  builder: external           # Docs are built in CI, not in Backstage
+  generator:
+    runIn: docker
+  publisher:
+    type: awsS3
+    awsS3:
+      bucketName: ${TECHDOCS_S3_BUCKET}
+      region: ${AWS_REGION}
+      accountId: ${AWS_ACCOUNT_ID}
+
+# =============================================================================
+# Kubernetes plugin — show pod status for each catalog component
+# =============================================================================
+kubernetes:
+  serviceLocatorMethod:
+    type: multiTenant
+  clusterLocatorMethods:
+    - type: config
+      clusters:
+        - name: production
+          url: ${K8S_PRODUCTION_URL}
+          authProvider: serviceAccount
+          skipTLSVerify: false
+          serviceAccountToken: ${K8S_PRODUCTION_SA_TOKEN}
+        - name: staging
+          url: ${K8S_STAGING_URL}
+          authProvider: serviceAccount
+          skipTLSVerify: false
+          serviceAccountToken: ${K8S_STAGING_SA_TOKEN}
+
+# =============================================================================
+# ArgoCD plugin — show deployment status per component
+# =============================================================================
+argocd:
+  username: ${ARGOCD_USERNAME}
+  password: ${ARGOCD_PASSWORD}
+  appLocatorMethods:
+    - type: config
+      instances:
+        - name: production
+          url: https://argocd.internal.company.com
+          token: ${ARGOCD_TOKEN}
+
+# =============================================================================
+# Cost Insights — AWS cost per team/service
+# =============================================================================
+costInsights:
+  engineerCost: 200000        # Annual fully-loaded engineer cost
+  products:
+    computeEngine:
+      name: EC2
+      icon: compute
+    cloudStorage:
+      name: S3
+      icon: storage
+    dataflow:
+      name: RDS
+      icon: data
+
+# =============================================================================
+# PagerDuty plugin — show on-call and incidents per service
+# =============================================================================
+pagerduty:
+  apiToken: ${PAGERDUTY_API_TOKEN}

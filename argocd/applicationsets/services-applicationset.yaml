@@ -1,0 +1,246 @@
+# =============================================================================
+# ArgoCD ApplicationSets — GitOps for All Services
+# =============================================================================
+# ApplicationSet generates ArgoCD Application resources dynamically.
+# Instead of manually creating one Application per service per environment,
+# ApplicationSet uses generators to create them automatically.
+#
+# This file defines two ApplicationSets:
+#   1. services-applicationset — all microservices across environments
+#   2. platform-applicationset — platform tooling (Backstage, monitoring, etc.)
+#
+# GitOps model:
+#   Every cluster change is driven by a git commit.
+#   Developers don't kubectl apply — they push to git.
+#   ArgoCD detects drift and converges the cluster to the desired state.
+#   This provides: full audit trail, rollback via git revert, and
+#   consistent state across dev/staging/prod.
+# =============================================================================
+
+# ─── ApplicationSet 1: All microservices across all environments ──────────────
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: services-applicationset
+  namespace: argocd
+  annotations:
+    platform.company.com/description: "Manages all microservice deployments via GitOps"
+spec:
+  # Generators discover services+environments to create Applications for
+  generators:
+    # Matrix generator: cartesian product of services × environments
+    - matrix:
+        generators:
+          # Generator 1: discover services from git directories
+          - git:
+              repoURL: https://github.com/company/platform-gitops
+              revision: HEAD
+              directories:
+                - path: "services/*/k8s"
+              # Produces: {{path.basename}} = service name, {{path}} = full path
+
+          # Generator 2: environments from a list
+          - list:
+              elements:
+                - environment: dev
+                  namespace: dev
+                  cluster: https://dev-eks.internal.company.com
+                  syncPolicy: automated    # Dev: auto-sync on every commit
+                  selfHeal: true
+                - environment: staging
+                  namespace: staging
+                  cluster: https://staging-eks.internal.company.com
+                  syncPolicy: automated
+                  selfHeal: true
+                - environment: production
+                  namespace: production
+                  cluster: https://production-eks.internal.company.com
+                  syncPolicy: manual       # Prod: manual sync (requires approval)
+                  selfHeal: false
+
+  # Template for each generated Application
+  template:
+    metadata:
+      # Name format: service-name-environment (e.g., order-service-production)
+      name: "{{path.basename}}-{{environment}}"
+      namespace: argocd
+      labels:
+        platform.company.com/service: "{{path.basename}}"
+        platform.company.com/environment: "{{environment}}"
+      annotations:
+        # Notifications — send Slack message on deploy
+        notifications.argoproj.io/subscribe.on-sync-succeeded.slack: deployments
+        notifications.argoproj.io/subscribe.on-sync-failed.slack: alerts
+        notifications.argoproj.io/subscribe.on-health-degraded.slack: alerts
+    spec:
+      project: microservices
+      source:
+        repoURL: https://github.com/company/platform-gitops
+        targetRevision: HEAD
+        # Use Helm with environment-specific values overlay
+        path: "{{path}}/overlays/{{environment}}"
+        helm:
+          valueFiles:
+            - values.yaml
+            - "values-{{environment}}.yaml"
+      destination:
+        server: "{{cluster}}"
+        namespace: "{{namespace}}"
+      syncPolicy:
+        automated:
+          prune: true       # Remove resources no longer in git
+          selfHeal: "{{selfHeal}}"
+          allowEmpty: false
+        syncOptions:
+          - CreateNamespace=true
+          - PrunePropagationPolicy=foreground
+          - PruneLast=true              # Delete old resources last (zero-downtime)
+          - RespectIgnoreDifferences=true
+          - ApplyOutOfSyncOnly=true     # Only sync resources that are out of sync
+        retry:
+          limit: 3
+          backoff:
+            duration: 30s
+            factor: 2
+            maxDuration: 3m
+      # Ignore differences in fields managed by other controllers
+      ignoreDifferences:
+        - group: apps
+          kind: Deployment
+          jsonPointers:
+            - /spec/replicas         # Managed by HPA
+        - group: ""
+          kind: ServiceAccount
+          jsonPointers:
+            - /imagePullSecrets      # Injected by k8s
+      revisionHistoryLimit: 5
+---
+# ─── ApplicationSet 2: Platform tooling ──────────────────────────────────────
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: platform-applicationset
+  namespace: argocd
+spec:
+  generators:
+    - git:
+        repoURL: https://github.com/company/platform-gitops
+        revision: HEAD
+        directories:
+          - path: "platform/*/helm"
+
+  template:
+    metadata:
+      name: "platform-{{path.basename}}"
+      namespace: argocd
+      labels:
+        platform.company.com/tier: platform
+      annotations:
+        notifications.argoproj.io/subscribe.on-sync-failed.slack: platform-alerts
+    spec:
+      project: platform
+      source:
+        repoURL: https://github.com/company/platform-gitops
+        targetRevision: HEAD
+        path: "{{path}}"
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: "{{path.basename}}"
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - CreateNamespace=true
+          - ServerSideApply=true    # Required for CRDs with large annotations
+---
+# ─── ArgoCD Project — microservices ──────────────────────────────────────────
+# Projects define RBAC boundaries. Microservices team can only deploy
+# to their allowed destinations — cannot touch platform namespaces.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: microservices
+  namespace: argocd
+spec:
+  description: "Production microservices — backend, payments, frontend teams"
+  sourceRepos:
+    - "https://github.com/company/*"
+  destinations:
+    - namespace: "dev"
+      server: "https://dev-eks.internal.company.com"
+    - namespace: "staging"
+      server: "https://staging-eks.internal.company.com"
+    - namespace: "production"
+      server: "https://production-eks.internal.company.com"
+  # What Kubernetes resources these applications can manage
+  clusterResourceWhitelist:
+    - group: ""
+      kind: Namespace
+  namespaceResourceWhitelist:
+    - group: "apps"
+      kind: Deployment
+    - group: "apps"
+      kind: ReplicaSet
+    - group: ""
+      kind: Service
+    - group: ""
+      kind: ConfigMap
+    - group: ""
+      kind: ServiceAccount
+    - group: networking.k8s.io
+      kind: Ingress
+    - group: autoscaling
+      kind: HorizontalPodAutoscaler
+    - group: policy
+      kind: PodDisruptionBudget
+    - group: platform.company.com  # Crossplane claims
+      kind: PostgreSQLInstance
+    - group: platform.company.com
+      kind: S3Bucket
+  # Block microservices from deploying to platform namespaces
+  namespaceResourceBlacklist:
+    - group: ""
+      kind: Secret     # Secrets managed by External Secrets Operator
+  orphanedResources:
+    warn: true
+  roles:
+    # Developer role — can sync but not delete
+    - name: developer
+      description: "Application developers — can sync and view"
+      policies:
+        - p, proj:microservices:developer, applications, get, microservices/*, allow
+        - p, proj:microservices:developer, applications, sync, microservices/*, allow
+      groups:
+        - company:backend-team
+        - company:payments-team
+    # Release manager — can also trigger hard refresh and delete
+    - name: release-manager
+      description: "Release managers — full application control"
+      policies:
+        - p, proj:microservices:release-manager, applications, *, microservices/*, allow
+      groups:
+        - company:platform-team
+---
+# ─── ArgoCD Project — platform tooling ───────────────────────────────────────
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: platform
+  namespace: argocd
+spec:
+  description: "Platform tooling — Backstage, monitoring, Crossplane, Tekton"
+  sourceRepos:
+    - "https://github.com/company/platform-gitops"
+  destinations:
+    - namespace: "*"
+      server: "https://kubernetes.default.svc"
+  clusterResourceWhitelist:
+    - group: "*"
+      kind: "*"   # Platform team has full cluster access
+  roles:
+    - name: platform-admin
+      policies:
+        - p, proj:platform:platform-admin, applications, *, platform/*, allow
+      groups:
+        - company:platform-team

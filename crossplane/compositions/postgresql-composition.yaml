@@ -1,0 +1,206 @@
+# =============================================================================
+# Crossplane Composition — PostgreSQL on RDS (Standard Tier)
+# =============================================================================
+# The Composition is the implementation behind the XRD.
+# Platform team writes and maintains Compositions — developers never see this.
+# It enforces platform defaults and security requirements:
+#   - Encryption at rest (KMS)
+#   - Encrypted in transit (ssl_enforcement = require)
+#   - Automated backups
+#   - Enhanced monitoring
+#   - Deletion protection
+#   - Private subnet placement only
+#   - Parameter group enforcing security settings
+# =============================================================================
+apiVersion: apiextensions.crossplane.io/v1
+kind: Composition
+metadata:
+  name: postgresql-aws-standard
+  labels:
+    provider: aws
+    tier: standard
+    platform.company.com/managed-by: platform-team
+spec:
+  compositeTypeRef:
+    apiVersion: platform.company.com/v1alpha1
+    kind: XPostgreSQLInstance
+  # WriteConnectionSecretToRef merges all output secrets (endpoint, creds)
+  # into one Kubernetes secret the app can consume
+  publishConnectionDetailsWithStoreConfigRef:
+    name: default
+
+  resources:
+    # ─── 1. DB Subnet Group ────────────────────────────────────────────────────
+    # Force databases into private subnets — never public
+    - name: subnet-group
+      base:
+        apiVersion: rds.aws.upbound.io/v1beta1
+        kind: SubnetGroup
+        spec:
+          forProvider:
+            description: "Crossplane-managed DB subnet group"
+            region: us-east-1
+            subnetIdSelector:
+              matchLabels:
+                access: private
+                platform.company.com/environment: production
+          providerConfigRef:
+            name: aws-provider
+      patches:
+        - type: FromCompositeFieldPath
+          fromFieldPath: spec.parameters.region
+          toFieldPath: spec.forProvider.region
+
+    # ─── 2. Security Group ─────────────────────────────────────────────────────
+    - name: security-group
+      base:
+        apiVersion: ec2.aws.upbound.io/v1beta1
+        kind: SecurityGroup
+        spec:
+          forProvider:
+            description: "Crossplane-managed RDS security group"
+            region: us-east-1
+            vpcIdSelector:
+              matchLabels:
+                platform.company.com/environment: production
+          providerConfigRef:
+            name: aws-provider
+      patches:
+        - type: FromCompositeFieldPath
+          fromFieldPath: spec.parameters.region
+          toFieldPath: spec.forProvider.region
+        # Name = claim name for traceability
+        - type: FromCompositeFieldPath
+          fromFieldPath: metadata.name
+          toFieldPath: spec.forProvider.tags.Name
+          transforms:
+            - type: string
+              string:
+                fmt: "crossplane-%s-sg"
+
+    # ─── 3. Parameter Group ────────────────────────────────────────────────────
+    # Platform-enforced security parameters — developers cannot override these
+    - name: parameter-group
+      base:
+        apiVersion: rds.aws.upbound.io/v1beta1
+        kind: ParameterGroup
+        spec:
+          forProvider:
+            description: "Crossplane-managed parameter group"
+            region: us-east-1
+            family: postgres16
+            parameter:
+              # Force SSL connections — no plaintext database connections
+              - name: rds.force_ssl
+                value: "1"
+              # Log all connections (compliance requirement)
+              - name: log_connections
+                value: "1"
+              # Log all disconnections
+              - name: log_disconnections
+                value: "1"
+              # Log queries taking > 1 second (performance + security audit)
+              - name: log_min_duration_statement
+                value: "1000"
+              # Log all DDL statements (CREATE, ALTER, DROP)
+              - name: log_statement
+                value: "ddl"
+              # Lock timeout — prevent long-running lock waits
+              - name: lock_timeout
+                value: "30000"
+              # Statement timeout — prevent runaway queries
+              - name: statement_timeout
+                value: "300000"
+          providerConfigRef:
+            name: aws-provider
+
+    # ─── 4. RDS Instance ───────────────────────────────────────────────────────
+    - name: rds-instance
+      base:
+        apiVersion: rds.aws.upbound.io/v1beta1
+        kind: Instance
+        spec:
+          forProvider:
+            region: us-east-1
+            engine: postgres
+            autoMinorVersionUpgrade: true      # Security patches applied automatically
+            copyTagsToSnapshot: true
+            deletionProtection: true           # Platform default — must be overridden explicitly
+            # Storage
+            allocatedStorage: 20
+            maxAllocatedStorage: 1000          # Autoscaling up to 1TB
+            storageType: gp3
+            storageEncrypted: true             # KMS encryption always enabled
+            kmsKeyIdSelector:
+              matchLabels:
+                platform.company.com/purpose: rds
+            # Networking
+            publiclyAccessible: false          # Never exposed to the internet
+            # Backup
+            backupRetentionPeriod: 7
+            backupWindow: "03:00-04:00"        # 3-4am UTC — low traffic window
+            maintenanceWindow: "Mon:04:00-Mon:05:00"
+            # Monitoring
+            monitoringInterval: 60             # Enhanced monitoring every 60 seconds
+            enabledCloudwatchLogsExports:
+              - postgresql
+              - upgrade
+            performanceInsightsEnabled: true
+            performanceInsightsRetentionPeriod: 7
+            # Auth — password managed by Crossplane, stored in Secret
+            username: postgres
+            skipFinalSnapshot: false
+            finalSnapshotIdentifierPrefix: "final"
+          # Output the connection details as a Kubernetes secret
+          writeConnectionSecretToRef:
+            namespace: crossplane-system
+          providerConfigRef:
+            name: aws-provider
+      # Patches map developer inputs → managed resource fields
+      patches:
+        - type: FromCompositeFieldPath
+          fromFieldPath: spec.parameters.storageGB
+          toFieldPath: spec.forProvider.allocatedStorage
+        - type: FromCompositeFieldPath
+          fromFieldPath: spec.parameters.instanceClass
+          toFieldPath: spec.forProvider.instanceClass
+        - type: FromCompositeFieldPath
+          fromFieldPath: spec.parameters.region
+          toFieldPath: spec.forProvider.region
+        - type: FromCompositeFieldPath
+          fromFieldPath: spec.parameters.multiAZ
+          toFieldPath: spec.forProvider.multiAz
+        - type: FromCompositeFieldPath
+          fromFieldPath: spec.parameters.backupRetentionDays
+          toFieldPath: spec.forProvider.backupRetentionPeriod
+        - type: FromCompositeFieldPath
+          fromFieldPath: spec.parameters.deletionProtection
+          toFieldPath: spec.forProvider.deletionProtection
+        - type: FromCompositeFieldPath
+          fromFieldPath: spec.parameters.engineVersion
+          toFieldPath: spec.forProvider.engineVersion
+        # Name tag from composite resource name (for cost allocation)
+        - type: FromCompositeFieldPath
+          fromFieldPath: metadata.name
+          toFieldPath: spec.forProvider.tags.Name
+        # Propagate connection details to composite resource
+        - type: ToCompositeFieldPath
+          fromFieldPath: status.atProvider.endpoint
+          toFieldPath: status.endpoint
+        # Mark instance as Ready when RDS is Available
+        - type: ToCompositeFieldPath
+          fromFieldPath: status.conditions
+          toFieldPath: status.conditions
+      connectionDetails:
+        - type: FromFieldPath
+          name: endpoint
+          fromFieldPath: status.atProvider.endpoint
+        - type: FromFieldPath
+          name: port
+          fromFieldPath: status.atProvider.port
+        - type: FromConnectionSecretKey
+          name: username
+          fromConnectionSecretKey: username
+        - type: FromConnectionSecretKey
+          name: password
+          fromConnectionSecretKey: password

@@ -1,0 +1,254 @@
+# =============================================================================
+# Backstage Software Catalog — Platform Components
+# =============================================================================
+# The catalog is the source of truth for every software component in the org.
+# Engineers register their services here with ownership, API contracts,
+# dependencies, and links to documentation and dashboards.
+#
+# CATALOG ENTITY TYPES:
+#   Domain    — High-level business domain (e.g., "Payments", "Identity")
+#   System    — Group of related services (e.g., "Order Management")
+#   Component — Individual deployable unit (microservice, library, job)
+#   API       — External interface of a component (OpenAPI, gRPC, async)
+#   Resource  — Infrastructure (RDS, S3, SQS, Kafka topic)
+# =============================================================================
+
+# ─── Domains ──────────────────────────────────────────────────────────────────
+apiVersion: backstage.io/v1alpha1
+kind: Domain
+metadata:
+  name: payments
+  description: "Payment processing, fraud detection, and financial reconciliation"
+  annotations:
+    backstage.io/techdocs-ref: dir:.
+spec:
+  owner: group:payments-team
+---
+apiVersion: backstage.io/v1alpha1
+kind: Domain
+metadata:
+  name: platform
+  description: "Internal developer platform — CI/CD, observability, infrastructure"
+spec:
+  owner: group:platform-team
+---
+# ─── Systems ──────────────────────────────────────────────────────────────────
+apiVersion: backstage.io/v1alpha1
+kind: System
+metadata:
+  name: order-management
+  description: "End-to-end order lifecycle: creation, fulfillment, and tracking"
+  annotations:
+    backstage.io/techdocs-ref: url:https://github.com/company/order-management/blob/main/docs/
+    grafana/dashboard-url: https://grafana.internal.company.com/d/order-management
+  tags:
+    - core-business
+    - event-driven
+spec:
+  owner: group:backend-team
+  domain: payments
+---
+apiVersion: backstage.io/v1alpha1
+kind: System
+metadata:
+  name: developer-platform
+  description: "Backstage IDP, CI/CD toolchain, and self-service infrastructure"
+spec:
+  owner: group:platform-team
+  domain: platform
+---
+# ─── Components ───────────────────────────────────────────────────────────────
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  name: order-service
+  description: "Core order management service — creates, tracks, and fulfills orders"
+  annotations:
+    # GitHub Actions CI
+    github.com/project-slug: company/order-service
+    # ArgoCD deployment status
+    argocd/app-name: order-service-production
+    # Kubernetes pod status
+    backstage.io/kubernetes-id: order-service
+    backstage.io/kubernetes-namespace: production
+    # TechDocs
+    backstage.io/techdocs-ref: url:https://github.com/company/order-service
+    # Grafana dashboard link
+    grafana/dashboard-url: https://grafana.internal.company.com/d/order-service
+    grafana/alert-label-selector: "service=order-service"
+    # PagerDuty integration
+    pagerduty.com/service-id: P1234AB
+    # Cost tracking
+    cost-insights/team: backend-team
+  tags:
+    - java
+    - spring-boot
+    - kafka
+    - production-critical
+  links:
+    - url: https://grafana.internal.company.com/d/order-service
+      title: Grafana Dashboard
+      icon: dashboard
+    - url: https://argocd.internal.company.com/applications/order-service-production
+      title: ArgoCD
+      icon: web
+    - url: https://github.com/company/order-service/actions
+      title: CI Pipeline
+      icon: code
+spec:
+  type: service
+  lifecycle: production
+  owner: group:backend-team
+  system: order-management
+  dependsOn:
+    - component:payment-service
+    - component:inventory-service
+    - resource:orders-database
+    - resource:orders-kafka-topic
+  providesApis:
+    - order-api
+---
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  name: payment-service
+  description: "Payment processing — card charges, refunds, and reconciliation"
+  annotations:
+    github.com/project-slug: company/payment-service
+    argocd/app-name: payment-service-production
+    backstage.io/kubernetes-id: payment-service
+    backstage.io/kubernetes-namespace: production
+    pagerduty.com/service-id: P2345BC
+    # PCI DSS scope marker — triggers compliance checks in scorecards
+    security.company.com/pci-scope: "true"
+  tags:
+    - java
+    - spring-boot
+    - pci-dss
+    - production-critical
+spec:
+  type: service
+  lifecycle: production
+  owner: group:payments-team
+  system: order-management
+  dependsOn:
+    - resource:payments-database
+    - resource:payment-provider-secret
+  consumesApis:
+    - payment-provider-api
+  providesApis:
+    - payment-api
+---
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  name: backstage-portal
+  description: "The Internal Developer Portal itself"
+  annotations:
+    github.com/project-slug: company/platform-engineering
+    backstage.io/kubernetes-id: backstage
+    backstage.io/kubernetes-namespace: platform
+  tags:
+    - nodejs
+    - typescript
+    - internal-tooling
+spec:
+  type: website
+  lifecycle: production
+  owner: group:platform-team
+  system: developer-platform
+  dependsOn:
+    - resource:backstage-database
+    - resource:backstage-redis
+---
+# ─── APIs ─────────────────────────────────────────────────────────────────────
+apiVersion: backstage.io/v1alpha1
+kind: API
+metadata:
+  name: order-api
+  description: "REST API for order management — CRUD operations on orders"
+  annotations:
+    backstage.io/techdocs-ref: url:https://github.com/company/order-service/blob/main/docs/api.md
+spec:
+  type: openapi
+  lifecycle: production
+  owner: group:backend-team
+  system: order-management
+  definition:
+    $text: https://github.com/company/order-service/blob/main/openapi.yaml
+---
+# ─── Resources ────────────────────────────────────────────────────────────────
+apiVersion: backstage.io/v1alpha1
+kind: Resource
+metadata:
+  name: orders-database
+  description: "PostgreSQL RDS instance for order storage — Multi-AZ, encrypted"
+  annotations:
+    # Links to Crossplane claim that provisions this resource
+    crossplane.io/claim-name: orders-db-claim
+    crossplane.io/claim-namespace: production
+    aws.amazon.com/arn: arn:aws:rds:us-east-1:123456789012:db:orders-production
+  tags:
+    - postgresql
+    - rds
+    - production
+spec:
+  type: database
+  owner: group:backend-team
+  system: order-management
+  dependsOn:
+    - component:order-service
+---
+apiVersion: backstage.io/v1alpha1
+kind: Resource
+metadata:
+  name: orders-kafka-topic
+  description: "Kafka topic for order events — order.created, order.fulfilled, order.cancelled"
+  tags:
+    - kafka
+    - messaging
+spec:
+  type: message-topic
+  owner: group:backend-team
+  system: order-management
+---
+# ─── Groups (Teams) ───────────────────────────────────────────────────────────
+apiVersion: backstage.io/v1alpha1
+kind: Group
+metadata:
+  name: platform-team
+  description: "Platform Engineering — IDP, CI/CD, infrastructure, observability"
+  profile:
+    email: platform-team@company.com
+    picture: https://avatars.githubusercontent.com/team/platform
+spec:
+  type: team
+  children: []
+  members:
+    - user:alice
+    - user:bob
+---
+apiVersion: backstage.io/v1alpha1
+kind: Group
+metadata:
+  name: backend-team
+  description: "Backend Engineering — order management and core services"
+  profile:
+    email: backend-team@company.com
+spec:
+  type: team
+  children: []
+  members:
+    - user:carol
+    - user:dave
+---
+apiVersion: backstage.io/v1alpha1
+kind: Group
+metadata:
+  name: payments-team
+  description: "Payments Engineering — payment processing and PCI compliance"
+  profile:
+    email: payments-team@company.com
+spec:
+  type: team
+  children: []

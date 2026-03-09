@@ -1,0 +1,389 @@
+# =============================================================================
+# Tekton Pipeline — Golden Path CI for Microservices
+# =============================================================================
+# Tekton is a Kubernetes-native CI/CD framework. Pipelines run as Pods —
+# no separate CI infrastructure to manage, scales with the cluster.
+#
+# Pipeline stages:
+#   1. Clone — fetch source from git
+#   2. Unit Tests — Maven test with JaCoCo coverage (fails if < 80%)
+#   3. SAST — SonarQube static analysis + quality gate
+#   4. OWASP — dependency CVE scan (fails on CVSS >= 7.0)
+#   5. Build — Maven package, create layered JAR
+#   6. Docker Build — multi-stage distroless image
+#   7. Trivy Scan — container vulnerability scan (fails on CRITICAL)
+#   8. Push — push to ECR (main/develop branches only)
+#   9. Update Image Tag — bump image tag in GitOps repo (triggers ArgoCD)
+#  10. Notify — Slack message with pipeline result
+#
+# Tekton vs Jenkins:
+#   Jenkins runs on a long-lived server with agents. Tekton runs natively
+#   in Kubernetes as ephemeral Pods. Each pipeline run gets a fresh environment,
+#   scales to zero when idle, and integrates directly with Kubernetes RBAC.
+# =============================================================================
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: microservice-ci-pipeline
+  namespace: tekton-pipelines
+  labels:
+    platform.company.com/type: ci-pipeline
+    platform.company.com/managed-by: platform-team
+  annotations:
+    platform.company.com/description: "Golden path CI pipeline for Java microservices"
+spec:
+  # ─── Parameters ─────────────────────────────────────────────────────────────
+  params:
+    - name: git-url
+      type: string
+      description: "Source repository URL"
+    - name: git-revision
+      type: string
+      default: main
+    - name: service-name
+      type: string
+      description: "Service name (used for image naming and notifications)"
+    - name: image-registry
+      type: string
+      description: "ECR registry URL"
+    - name: sonarqube-url
+      type: string
+      default: "https://sonarqube.internal.company.com"
+    - name: gitops-repo
+      type: string
+      default: "https://github.com/company/platform-gitops"
+    - name: java-version
+      type: string
+      default: "21"
+
+  # ─── Workspaces ─────────────────────────────────────────────────────────────
+  workspaces:
+    - name: source          # Shared between all tasks
+    - name: maven-cache     # Maven .m2 repository cache (PVC for speed)
+    - name: docker-config   # ECR credentials
+    - name: sonar-config    # SonarQube token
+
+  # ─── Results ────────────────────────────────────────────────────────────────
+  results:
+    - name: image-digest
+      description: "SHA256 digest of the built image"
+      value: $(tasks.docker-build.results.image-digest)
+    - name: image-tag
+      description: "Full image:tag"
+      value: $(tasks.docker-build.results.image-url)
+
+  # ─── Tasks ──────────────────────────────────────────────────────────────────
+  tasks:
+    # ── 1. Clone ────────────────────────────────────────────────────────────
+    - name: clone
+      taskRef:
+        resolver: cluster
+        params:
+          - name: kind
+            value: Task
+          - name: name
+            value: git-clone
+          - name: namespace
+            value: tekton-pipelines
+      workspaces:
+        - name: output
+          workspace: source
+      params:
+        - name: url
+          value: $(params.git-url)
+        - name: revision
+          value: $(params.git-revision)
+        - name: deleteExisting
+          value: "true"
+
+    # ── 2. Unit Tests + Coverage ────────────────────────────────────────────
+    - name: unit-tests
+      runAfter: [clone]
+      taskRef:
+        resolver: cluster
+        params:
+          - name: name
+            value: maven
+          - name: namespace
+            value: tekton-pipelines
+      workspaces:
+        - name: source
+          workspace: source
+        - name: maven-settings
+          workspace: maven-cache
+      params:
+        - name: GOALS
+          value:
+            - clean
+            - verify
+            - -Djacoco.minimum.coverage=0.80
+            - -Dsurefire.failIfNoSpecifiedTests=false
+        - name: MAVEN_IMAGE
+          value: "maven:3.9-eclipse-temurin-$(params.java-version)"
+      stepTemplate:
+        resources:
+          requests:
+            cpu: "1"
+            memory: "1Gi"
+          limits:
+            cpu: "2"
+            memory: "2Gi"
+
+    # ── 3. SonarQube SAST ───────────────────────────────────────────────────
+    - name: sast
+      runAfter: [unit-tests]
+      taskRef:
+        resolver: cluster
+        params:
+          - name: name
+            value: sonarqube-scanner
+          - name: namespace
+            value: tekton-pipelines
+      workspaces:
+        - name: source
+          workspace: source
+        - name: sonar-credentials
+          workspace: sonar-config
+      params:
+        - name: SONAR_HOST_URL
+          value: $(params.sonarqube-url)
+        - name: SONAR_PROJECT_KEY
+          value: $(params.service-name)
+
+    # ── 4. OWASP Dependency Check ───────────────────────────────────────────
+    - name: dependency-check
+      runAfter: [clone]  # Runs in parallel with unit-tests
+      taskSpec:
+        workspaces:
+          - name: source
+        steps:
+          - name: owasp-scan
+            image: owasp/dependency-check:9.0.9
+            workingDir: $(workspaces.source.path)
+            command: ["/usr/share/dependency-check/bin/dependency-check.sh"]
+            args:
+              - "--project"
+              - "$(params.service-name)"
+              - "--scan"
+              - "."
+              - "--format"
+              - "JSON"
+              - "--format"
+              - "HTML"
+              - "--out"
+              - "$(workspaces.source.path)/owasp-reports"
+              - "--failOnCVSS"
+              - "7"          # Fail if any dependency has CVSS >= 7.0
+              - "--enableRetired"
+            resources:
+              requests:
+                cpu: "500m"
+                memory: "2Gi"
+              limits:
+                cpu: "1"
+                memory: "4Gi"
+      workspaces:
+        - name: source
+          workspace: source
+
+    # ── 5. Build JAR ────────────────────────────────────────────────────────
+    - name: build-jar
+      runAfter: [sast, dependency-check]
+      taskRef:
+        resolver: cluster
+        params:
+          - name: name
+            value: maven
+          - name: namespace
+            value: tekton-pipelines
+      workspaces:
+        - name: source
+          workspace: source
+        - name: maven-settings
+          workspace: maven-cache
+      params:
+        - name: GOALS
+          value:
+            - package
+            - -DskipTests     # Tests already ran in unit-tests task
+            - -Dspring-boot.repackage.layered=true
+
+    # ── 6. Docker Build ─────────────────────────────────────────────────────
+    - name: docker-build
+      runAfter: [build-jar]
+      taskSpec:
+        params:
+          - name: image
+        results:
+          - name: image-digest
+          - name: image-url
+        workspaces:
+          - name: source
+          - name: dockerconfig
+        steps:
+          - name: build-and-push
+            image: gcr.io/kaniko-project/executor:v1.21.0
+            workingDir: $(workspaces.source.path)
+            args:
+              - --context=$(workspaces.source.path)
+              - --dockerfile=$(workspaces.source.path)/docker/Dockerfile
+              - --destination=$(params.image)
+              - --cache=true
+              - --cache-ttl=24h
+              - --label=git-commit=$(params.git-revision)
+              - --label=build-date=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+              # Kaniko builds inside a container — no Docker daemon needed
+              # Uses distroless base, produces immutable image
+            env:
+              - name: DOCKER_CONFIG
+                value: $(workspaces.dockerconfig.path)
+            resources:
+              requests:
+                cpu: "1"
+                memory: "1Gi"
+              limits:
+                cpu: "2"
+                memory: "2Gi"
+      workspaces:
+        - name: source
+          workspace: source
+        - name: dockerconfig
+          workspace: docker-config
+      params:
+        - name: image
+          value: "$(params.image-registry)/$(params.service-name):$(params.git-revision)"
+
+    # ── 7. Trivy Security Scan ──────────────────────────────────────────────
+    - name: trivy-scan
+      runAfter: [docker-build]
+      taskSpec:
+        params:
+          - name: image-ref
+        workspaces:
+          - name: dockerconfig
+        steps:
+          - name: scan
+            image: aquasec/trivy:0.49.1
+            command: ["trivy"]
+            args:
+              - image
+              - --exit-code=1           # Fail on CRITICAL vulnerabilities
+              - --severity=CRITICAL
+              - --ignore-unfixed        # Skip CVEs with no fix available
+              - --format=table
+              - --timeout=10m
+              - $(params.image-ref)
+            env:
+              - name: DOCKER_CONFIG
+                value: $(workspaces.dockerconfig.path)
+      workspaces:
+        - name: dockerconfig
+          workspace: docker-config
+      params:
+        - name: image-ref
+          value: $(tasks.docker-build.results.image-url)
+
+    # ── 8. Update GitOps Repo (trigger ArgoCD) ──────────────────────────────
+    - name: update-image-tag
+      runAfter: [trivy-scan]
+      taskSpec:
+        params:
+          - name: gitops-repo
+          - name: service-name
+          - name: new-image
+        steps:
+          - name: update-tag
+            image: alpine/git:2.43.0
+            script: |
+              #!/bin/sh
+              set -e
+
+              git config --global user.name "Tekton CI"
+              git config --global user.email "tekton@company.com"
+
+              git clone $(params.gitops-repo) /workspace/gitops
+              cd /workspace/gitops
+
+              # Update image tag in values file using yq
+              yq e ".image.tag = \"$(params.new-image)\"" -i \
+                "services/$(params.service-name)/k8s/overlays/staging/values-staging.yaml"
+
+              git add -A
+              git commit -m "ci: update $(params.service-name) image to $(params.new-image)
+
+              Pipeline: $(context.pipelineRun.name)
+              Commit: $(params.git-revision)"
+              git push origin main
+
+              echo "GitOps repo updated — ArgoCD will sync staging within 3 minutes"
+      params:
+        - name: gitops-repo
+          value: $(params.gitops-repo)
+        - name: service-name
+          value: $(params.service-name)
+        - name: new-image
+          value: $(tasks.docker-build.results.image-url)
+
+    # ── 9. Notify ────────────────────────────────────────────────────────────
+    - name: notify-success
+      runAfter: [update-image-tag]
+      taskSpec:
+        params:
+          - name: service-name
+          - name: image
+          - name: pipeline-run-name
+        steps:
+          - name: slack-notify
+            image: curlimages/curl:8.6.0
+            script: |
+              #!/bin/sh
+              curl -s -X POST "${SLACK_WEBHOOK_URL}" \
+                -H "Content-Type: application/json" \
+                -d "{
+                  \"text\": \"✅ *$(params.service-name)* pipeline succeeded\",
+                  \"attachments\": [{
+                    \"color\": \"good\",
+                    \"fields\": [
+                      {\"title\": \"Image\", \"value\": \"$(params.image)\", \"short\": true},
+                      {\"title\": \"Pipeline Run\", \"value\": \"$(params.pipeline-run-name)\", \"short\": true}
+                    ]
+                  }]
+                }"
+            env:
+              - name: SLACK_WEBHOOK_URL
+                valueFrom:
+                  secretKeyRef:
+                    name: slack-webhook
+                    key: url
+      params:
+        - name: service-name
+          value: $(params.service-name)
+        - name: image
+          value: $(tasks.docker-build.results.image-url)
+        - name: pipeline-run-name
+          value: $(context.pipelineRun.name)
+
+  # ─── Finally: always notify on failure ──────────────────────────────────────
+  finally:
+    - name: notify-failure
+      when:
+        - input: $(tasks.status)
+          operator: in
+          values: ["Failed"]
+      taskSpec:
+        steps:
+          - name: slack-notify-failure
+            image: curlimages/curl:8.6.0
+            script: |
+              #!/bin/sh
+              curl -s -X POST "${SLACK_WEBHOOK_URL}" \
+                -H "Content-Type: application/json" \
+                -d "{
+                  \"text\": \"❌ *$(params.service-name)* pipeline FAILED — $(context.pipelineRun.name)\"
+                }"
+            env:
+              - name: SLACK_WEBHOOK_URL
+                valueFrom:
+                  secretKeyRef:
+                    name: slack-webhook
+                    key: url

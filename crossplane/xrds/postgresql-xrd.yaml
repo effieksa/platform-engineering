@@ -1,0 +1,110 @@
+# =============================================================================
+# Crossplane — Composite Resource Definition (XRD)
+# =============================================================================
+# Crossplane extends Kubernetes to provision ANY cloud resource using the
+# Kubernetes API. Developers request infrastructure the same way they request
+# a Deployment: write a YAML, apply it, done.
+#
+# Architecture:
+#   XRD (this file) — defines the API shape (what fields can developers set?)
+#   Composition     — defines HOW to fulfill the request (which AWS resources
+#                     to create, with what defaults and constraints)
+#   Claim           — what developers actually write (simplified view of XRD)
+#   ManagedResource — the actual AWS resource (created by provider-aws)
+#
+# Why Crossplane over Terraform for self-service:
+#   - Developers don't need Terraform knowledge or AWS IAM permissions
+#   - Requests go through GitOps (ArgoCD) — full audit trail
+#   - Kubernetes RBAC controls who can request what
+#   - Resources are continuously reconciled (drift detection built-in)
+#   - Platform team controls the Composition (guardrails) centrally
+#
+# NIST 800-53 CM-3 — Configuration Change Control
+# =============================================================================
+apiVersion: apiextensions.crossplane.io/v1
+kind: CompositeResourceDefinition
+metadata:
+  name: xpostgresqlinstances.platform.company.com
+  annotations:
+    platform.company.com/description: "Self-service PostgreSQL on RDS"
+    platform.company.com/owner: "platform-team"
+    platform.company.com/docs: "https://backstage.internal.company.com/docs/postgresql"
+spec:
+  group: platform.company.com
+  names:
+    kind: XPostgreSQLInstance
+    plural: xpostgresqlinstances
+  # The Claim resource — what developers create in their namespace
+  claimNames:
+    kind: PostgreSQLInstance
+    plural: postgresqlinstances
+  # Which namespaces can create claims
+  # (developers create Claims in their app namespace, not cluster-wide)
+  defaultCompositionRef:
+    name: postgresql-aws-standard
+  connectionSecretKeys:
+    - username
+    - password
+    - endpoint
+    - port
+    - database
+  versions:
+    - name: v1alpha1
+      served: true
+      referenceable: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required:
+                - parameters
+              properties:
+                parameters:
+                  type: object
+                  required:
+                    - storageGB
+                    - instanceClass
+                    - region
+                  properties:
+                    storageGB:
+                      type: integer
+                      minimum: 20
+                      maximum: 10000
+                      description: "Storage in GB (20–10000). Autoscaling enabled above this."
+                    instanceClass:
+                      type: string
+                      enum:
+                        - db.t4g.small
+                        - db.t4g.medium
+                        - db.t4g.large
+                        - db.r6g.large
+                        - db.r6g.xlarge
+                      description: "RDS instance type. Choose based on expected load."
+                    region:
+                      type: string
+                      default: us-east-1
+                      enum: ["us-east-1", "eu-west-1", "ap-southeast-1"]
+                    multiAZ:
+                      type: boolean
+                      default: true
+                      description: "Multi-AZ deployment for high availability. Always true in prod."
+                    backupRetentionDays:
+                      type: integer
+                      minimum: 1
+                      maximum: 35
+                      default: 7
+                    deletionProtection:
+                      type: boolean
+                      default: true
+                      description: "Prevents accidental deletion. Must be disabled before destroy."
+                    engineVersion:
+                      type: string
+                      default: "16.1"
+                      enum: ["16.1", "15.5", "14.10"]
+                    allowedCIDRs:
+                      type: array
+                      items:
+                        type: string
+                      description: "CIDR ranges allowed to connect (defaults to cluster CIDR only)"

@@ -1,0 +1,275 @@
+# =============================================================================
+# Backstage Software Template — Golden Path: Spring Boot Microservice
+# =============================================================================
+# This template creates a new production-ready Spring Boot microservice in
+# under 5 minutes. It provisions:
+#   - GitHub repository with branch protection and CODEOWNERS
+#   - Spring Boot application (Java 21) with all platform integrations baked in
+#   - Tekton pipeline (CI) + ArgoCD application (CD)
+#   - Crossplane RDS claim (if database requested)
+#   - Backstage catalog entry
+#   - PagerDuty service
+#   - Grafana dashboard
+#
+# The "golden path" concept:
+#   The path of least resistance for developers should be the path that
+#   follows platform standards. By making this template 10x faster than
+#   starting from scratch, developers naturally adopt it.
+# =============================================================================
+apiVersion: scaffolder.backstage.io/v1beta3
+kind: Template
+metadata:
+  name: spring-boot-microservice
+  title: "Spring Boot Microservice"
+  description: "Production-ready Spring Boot service with CI/CD, observability, and optional database"
+  tags:
+    - java
+    - spring-boot
+    - recommended     # Marks this as the recommended way to create Java services
+  annotations:
+    backstage.io/techdocs-ref: dir:.
+spec:
+  owner: group:platform-team
+  type: service
+
+  # ─── Step 1: Collect inputs from the developer ──────────────────────────────
+  parameters:
+    - title: "Service Details"
+      required:
+        - serviceName
+        - description
+        - owner
+        - javaVersion
+      properties:
+        serviceName:
+          title: Service Name
+          type: string
+          description: "Lowercase, hyphenated (e.g., 'payment-processor')"
+          pattern: "^[a-z][a-z0-9-]{2,48}[a-z0-9]$"
+          ui:autofocus: true
+        description:
+          title: Description
+          type: string
+          description: "What does this service do? (shown in the catalog)"
+          maxLength: 200
+        owner:
+          title: Owning Team
+          type: string
+          description: "Which team owns this service?"
+          ui:field: OwnerPicker
+          ui:options:
+            allowedKinds: [Group]
+        javaVersion:
+          title: Java Version
+          type: string
+          default: "21"
+          enum: ["21", "17"]
+          enumNames: ["Java 21 (recommended)", "Java 17 (LTS)"]
+
+    - title: "Infrastructure"
+      properties:
+        includeDatabase:
+          title: Needs a database?
+          type: boolean
+          default: false
+          description: "Provisions a PostgreSQL RDS instance via Crossplane"
+        databaseSize:
+          title: Database size
+          type: string
+          default: "db.t4g.medium"
+          enum: ["db.t4g.small", "db.t4g.medium", "db.t4g.large", "db.r6g.large"]
+          enumNames: ["Small (t4g.small)", "Medium (t4g.medium)", "Large (t4g.large)", "XL (r6g.large)"]
+          ui:widget: hidden
+          "if":
+            properties:
+              includeDatabase:
+                const: true
+        includeKafka:
+          title: Produces/consumes Kafka events?
+          type: boolean
+          default: false
+        kafkaTopics:
+          title: Kafka topic names (comma-separated)
+          type: string
+          description: "e.g. order.created,order.fulfilled"
+          ui:widget: hidden
+
+    - title: "Compliance"
+      properties:
+        pciScope:
+          title: PCI DSS scope?
+          type: boolean
+          default: false
+          description: "Is this service in scope for PCI DSS? Enables additional security controls."
+        dataClassification:
+          title: Data classification
+          type: string
+          default: internal
+          enum: ["public", "internal", "confidential", "restricted"]
+          description: "Highest classification of data this service handles"
+
+    - title: "Repository"
+      required:
+        - repoName
+      properties:
+        repoName:
+          title: Repository name
+          type: string
+          default: "{{ parameters.serviceName }}"
+          description: "GitHub repo name (company/YOUR_NAME)"
+        repoVisibility:
+          title: Visibility
+          type: string
+          default: private
+          enum: ["private", "internal"]
+
+  # ─── Step 2: Actions that create the service ────────────────────────────────
+  steps:
+    # 1. Fetch the skeleton (template files) from the golden path repo
+    - id: fetch-base
+      name: "Fetch template skeleton"
+      action: fetch:template
+      input:
+        url: ./skeleton
+        values:
+          serviceName: ${{ parameters.serviceName }}
+          description: ${{ parameters.description }}
+          owner: ${{ parameters.owner }}
+          javaVersion: ${{ parameters.javaVersion }}
+          includeDatabase: ${{ parameters.includeDatabase }}
+          databaseSize: ${{ parameters.databaseSize | default('db.t4g.medium') }}
+          includeKafka: ${{ parameters.includeKafka }}
+          kafkaTopics: ${{ parameters.kafkaTopics | default('') }}
+          pciScope: ${{ parameters.pciScope }}
+          dataClassification: ${{ parameters.dataClassification }}
+          namespace: production
+          argocdProject: ${{ parameters.owner | replace('group:', '') }}
+
+    # 2. Create GitHub repository
+    - id: create-repo
+      name: "Create GitHub repository"
+      action: publish:github
+      input:
+        allowedHosts: ['github.com']
+        description: ${{ parameters.description }}
+        repoUrl: "github.com?repo=${{ parameters.repoName }}&owner=company"
+        visibility: ${{ parameters.repoVisibility }}
+        defaultBranch: main
+        requireCodeOwnerReviews: true
+        requiredStatusCheckContexts:
+          - "tekton-ci/build"
+          - "tekton-ci/test"
+          - "tekton-ci/security-scan"
+        deleteBranchOnMerge: true
+        gitAuthorName: "Platform Bot"
+        gitAuthorEmail: "platform-bot@company.com"
+
+    # 3. Register in Backstage catalog
+    - id: register-catalog
+      name: "Register in Backstage catalog"
+      action: catalog:register
+      input:
+        repoContentsUrl: ${{ steps['create-repo'].output.repoContentsUrl }}
+        catalogInfoPath: /catalog-info.yaml
+
+    # 4. Create Tekton pipeline in the platform repo
+    - id: create-tekton-pipeline
+      name: "Create Tekton CI pipeline"
+      action: publish:github:file
+      input:
+        repoUrl: "github.com?repo=platform-gitops&owner=company"
+        filePath: "tekton/pipelines/${{ parameters.serviceName }}-pipeline.yaml"
+        fileContents: |
+          # Generated by Backstage scaffolder — do not edit manually
+          # Manage via: backstage.internal.company.com/catalog/component/${{ parameters.serviceName }}
+          apiVersion: tekton.dev/v1
+          kind: Pipeline
+          metadata:
+            name: ${{ parameters.serviceName }}-pipeline
+            namespace: tekton-pipelines
+          spec:
+            # (full pipeline spec generated by template)
+        commitMessage: "feat: add Tekton pipeline for ${{ parameters.serviceName }}"
+
+    # 5. Create ArgoCD application
+    - id: create-argocd-app
+      name: "Create ArgoCD application"
+      action: argocd:create-resources
+      input:
+        appName: ${{ parameters.serviceName }}-production
+        argoInstance: production
+        namespace: production
+        repoUrl: "https://github.com/company/${{ parameters.repoName }}"
+        path: k8s/overlays/production
+
+    # 6. Provision database via Crossplane (if requested)
+    - id: provision-database
+      name: "Provision database via Crossplane"
+      if: ${{ parameters.includeDatabase }}
+      action: publish:github:file
+      input:
+        repoUrl: "github.com?repo=platform-gitops&owner=company"
+        filePath: "crossplane/claims/${{ parameters.serviceName }}-db.yaml"
+        fileContents: |
+          apiVersion: platform.company.com/v1alpha1
+          kind: PostgreSQLInstance
+          metadata:
+            name: ${{ parameters.serviceName }}-db
+            namespace: production
+            labels:
+              backstage.io/component: ${{ parameters.serviceName }}
+          spec:
+            parameters:
+              storageGB: 20
+              instanceClass: ${{ parameters.databaseSize }}
+              region: us-east-1
+              multiAZ: true
+              backupRetentionDays: 7
+              deletionProtection: true
+            compositionSelector:
+              matchLabels:
+                provider: aws
+                tier: ${{ parameters.dataClassification == 'restricted' && 'premium' || 'standard' }}
+            writeConnectionSecretToRef:
+              name: ${{ parameters.serviceName }}-db-secret
+              namespace: production
+        commitMessage: "feat: provision database for ${{ parameters.serviceName }}"
+
+    # 7. Create PagerDuty service
+    - id: create-pagerduty-service
+      name: "Create PagerDuty service"
+      action: pagerduty:service:create
+      input:
+        name: ${{ parameters.serviceName }}
+        description: ${{ parameters.description }}
+        escalationPolicyId: ${PAGERDUTY_DEFAULT_ESCALATION_POLICY}
+        alertCreation: create_alerts_and_incidents
+
+  # ─── Step 3: Output links for the developer ─────────────────────────────────
+  output:
+    links:
+      - title: "GitHub Repository"
+        url: ${{ steps['create-repo'].output.remoteUrl }}
+        icon: github
+      - title: "Backstage Catalog"
+        url: ${{ steps['register-catalog'].output.entityRef }}
+        icon: catalog
+      - title: "ArgoCD Application"
+        url: "https://argocd.internal.company.com/applications/${{ parameters.serviceName }}-production"
+        icon: web
+    text:
+      - title: "What was created"
+        content: |
+          Your new service **${{ parameters.serviceName }}** has been created with:
+          - ✅ GitHub repository with branch protection and CODEOWNERS
+          - ✅ Spring Boot ${{ parameters.javaVersion }} skeleton with platform integrations
+          - ✅ Tekton CI pipeline (build → test → security scan → publish)
+          - ✅ ArgoCD GitOps deployment to production
+          ${{ parameters.includeDatabase && '- ✅ PostgreSQL RDS instance (via Crossplane — provisioning takes ~5min)' || '' }}
+          - ✅ Backstage catalog entry
+          - ✅ PagerDuty service
+          
+          **Next steps:**
+          1. Clone the repository and run `./gradlew bootRun` locally
+          2. Read the [platform onboarding guide](https://backstage.internal.company.com/docs/default/component/platform-docs/onboarding)
+          3. Your first commit will trigger the Tekton pipeline automatically

@@ -1,0 +1,185 @@
+# =============================================================================
+# Tekton Triggers — GitHub Webhook → Pipeline
+# =============================================================================
+# When a developer pushes to GitHub, GitHub sends a webhook to the
+# Tekton EventListener. The TriggerBinding extracts fields from the
+# webhook payload, the TriggerTemplate creates a PipelineRun.
+#
+# Result: every push automatically triggers CI — no manual intervention.
+# Developers don't need to think about CI — it just runs.
+# =============================================================================
+
+# ─── EventListener — receives GitHub webhooks ────────────────────────────────
+apiVersion: triggers.tekton.dev/v1beta1
+kind: EventListener
+metadata:
+  name: github-event-listener
+  namespace: tekton-pipelines
+spec:
+  serviceAccountName: tekton-triggers-sa
+  resources:
+    kubernetesResource:
+      serviceType: LoadBalancer    # Exposed externally to receive GitHub webhooks
+      spec:
+        template:
+          spec:
+            containers:
+              - resources:
+                  requests:
+                    cpu: "100m"
+                    memory: "128Mi"
+                  limits:
+                    cpu: "500m"
+                    memory: "256Mi"
+  triggers:
+    # Trigger on push to main or develop branches
+    - name: github-push-main
+      interceptors:
+        # Validate GitHub webhook signature
+        - ref:
+            name: github
+          params:
+            - name: secretRef
+              value:
+                secretName: github-webhook-secret
+                secretKey: secret
+            - name: eventTypes
+              value: ["push"]
+        # CEL filter — only trigger for main and develop branches
+        - ref:
+            name: cel
+          params:
+            - name: filter
+              value: >
+                header.match('X-GitHub-Event', 'push') &&
+                (body.ref == 'refs/heads/main' || body.ref == 'refs/heads/develop') &&
+                !body.deleted
+        # Extract service name from repo name
+        - ref:
+            name: cel
+          params:
+            - name: overlays
+              value:
+                - key: service_name
+                  expression: "body.repository.name"
+                - key: git_revision
+                  expression: "body.head_commit.id"
+                - key: branch
+                  expression: "body.ref.split('/')[2]"
+      bindings:
+        - ref: github-push-binding
+      template:
+        ref: microservice-pipeline-template
+
+    # Trigger on pull requests (for preview environments and CI checks)
+    - name: github-pr
+      interceptors:
+        - ref:
+            name: github
+          params:
+            - name: secretRef
+              value:
+                secretName: github-webhook-secret
+                secretKey: secret
+            - name: eventTypes
+              value: ["pull_request"]
+        - ref:
+            name: cel
+          params:
+            - name: filter
+              value: >
+                body.action in ['opened', 'synchronize', 'reopened'] &&
+                !body.pull_request.draft
+        - ref:
+            name: cel
+          params:
+            - name: overlays
+              value:
+                - key: service_name
+                  expression: "body.repository.name"
+                - key: git_revision
+                  expression: "body.pull_request.head.sha"
+                - key: pr_number
+                  expression: "string(body.pull_request.number)"
+      bindings:
+        - ref: github-pr-binding
+      template:
+        ref: pr-pipeline-template
+---
+# ─── TriggerBinding — extract fields from webhook payload ─────────────────────
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerBinding
+metadata:
+  name: github-push-binding
+  namespace: tekton-pipelines
+spec:
+  params:
+    - name: git-url
+      value: $(body.repository.clone_url)
+    - name: git-revision
+      value: $(extensions.git_revision)
+    - name: service-name
+      value: $(extensions.service_name)
+    - name: branch
+      value: $(extensions.branch)
+---
+# ─── TriggerTemplate — create a PipelineRun ──────────────────────────────────
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerTemplate
+metadata:
+  name: microservice-pipeline-template
+  namespace: tekton-pipelines
+spec:
+  params:
+    - name: git-url
+    - name: git-revision
+    - name: service-name
+    - name: branch
+  resourcetemplates:
+    - apiVersion: tekton.dev/v1
+      kind: PipelineRun
+      metadata:
+        generateName: "$(tt.params.service-name)-ci-"
+        namespace: tekton-pipelines
+        labels:
+          tekton.dev/pipeline: microservice-ci-pipeline
+          platform.company.com/service: $(tt.params.service-name)
+          platform.company.com/branch: $(tt.params.branch)
+        annotations:
+          # Link back to GitHub commit for traceability
+          platform.company.com/git-url: $(tt.params.git-url)
+          platform.company.com/git-revision: $(tt.params.git-revision)
+      spec:
+        pipelineRef:
+          name: microservice-ci-pipeline
+        params:
+          - name: git-url
+            value: $(tt.params.git-url)
+          - name: git-revision
+            value: $(tt.params.git-revision)
+          - name: service-name
+            value: $(tt.params.service-name)
+          - name: image-registry
+            value: ${AWS_ACCOUNT_ID}.dkr.ecr.us-east-1.amazonaws.com
+        workspaces:
+          - name: source
+            volumeClaimTemplate:
+              spec:
+                accessModes: [ReadWriteOnce]
+                resources:
+                  requests:
+                    storage: 1Gi
+                storageClassName: gp3
+          - name: maven-cache
+            persistentVolumeClaim:
+              claimName: maven-cache-pvc  # Shared across pipeline runs for speed
+          - name: docker-config
+            secret:
+              secretName: ecr-credentials
+          - name: sonar-config
+            secret:
+              secretName: sonarqube-token
+        # Timeout: pipelines that take > 30 minutes are aborted
+        timeouts:
+          pipeline: 30m
+          tasks: 20m
